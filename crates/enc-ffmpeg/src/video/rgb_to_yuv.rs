@@ -272,7 +272,11 @@ fn positive_linesize(frame: &frame::Video, plane: usize) -> Option<usize> {
         return None;
     }
     let raw = unsafe { (*frame.as_ptr()).linesize[plane] };
-    if raw <= 0 { None } else { Some(raw as usize) }
+    if raw <= 0 {
+        None
+    } else {
+        Some(raw as usize)
+    }
 }
 
 fn covers(stride: usize, row_bytes: usize, height: usize, len: usize) -> bool {
@@ -443,7 +447,7 @@ pub(crate) fn convert_or_scale(
 mod avx2 {
     use std::arch::x86_64::*;
 
-    use super::{BoxJob, Job, ROUND, convert_box2, convert_range};
+    use super::{convert_box2, convert_range, BoxJob, Job, ROUND};
 
     struct Coeffs {
         y_r: __m256i,
@@ -526,9 +530,41 @@ mod avx2 {
     unsafe fn convert_box<const BGR: bool, const NV12: bool>(job: &BoxJob) {
         unsafe {
             debug_assert!(job.dst_width.is_multiple_of(2) && job.dst_height.is_multiple_of(2));
+            let pairs = job.dst_height / 2;
+            let workers = conversion_workers(pairs);
+            if workers == 1 {
+                convert_box_pairs::<BGR, NV12>(job, 0, pairs);
+                return;
+            }
+            let shared = job as *const BoxJob as usize;
+            std::thread::scope(|scope| {
+                let chunk = pairs.div_ceil(workers);
+                for worker in 0..workers {
+                    let start = worker * chunk;
+                    let end = (start + chunk).min(pairs);
+                    if start >= end {
+                        continue;
+                    }
+                    scope.spawn(move || {
+                        let job = &*(shared as *const BoxJob);
+                        convert_box_pairs::<BGR, NV12>(job, start, end);
+                    });
+                }
+            });
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn convert_box_pairs<const BGR: bool, const NV12: bool>(
+        job: &BoxJob,
+        start_pair: usize,
+        end_pair: usize,
+    ) {
+        unsafe {
             let coeffs = Coeffs::new();
-            let mut y = 0;
-            while y + 1 < job.dst_height {
+            let mut y = start_pair * 2;
+            let y_end = end_pair * 2;
+            while y + 1 < y_end {
                 let mut x = 0;
                 while x + 8 <= job.dst_width {
                     kernel_box8::<BGR, NV12>(job, &coeffs, x, y);
@@ -677,12 +713,63 @@ mod avx2 {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    fn conversion_workers(pairs: usize) -> usize {
+        // Below this, spawning workers costs more than the rows they convert.
+        // 320x180 (the swscale parity test) is just above the line.
+        if pairs < 48 {
+            return 1;
+        }
+        let cpus = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        // Leave cores for the encoder that runs as soon as this returns.
+        cpus.clamp(1, 4).min(pairs / 16).max(1)
+    }
+
     unsafe fn convert<const BGR: bool, const NV12: bool>(job: &Job) {
         unsafe {
+            let pairs = job.height / 2;
+            let workers = conversion_workers(pairs);
+            if workers == 1 {
+                convert_pairs::<BGR, NV12>(job, 0, pairs);
+            } else {
+                // Each worker writes a disjoint pair of luma rows and the chroma
+                // row between them. The job only borrows the caller's frames,
+                // which stay alive until `scope` joins.
+                let shared = job as *const Job as usize;
+                std::thread::scope(|scope| {
+                    let chunk = pairs.div_ceil(workers);
+                    for worker in 0..workers {
+                        let start = worker * chunk;
+                        let end = (start + chunk).min(pairs);
+                        if start >= end {
+                            continue;
+                        }
+                        scope.spawn(move || {
+                            let job = &*(shared as *const Job);
+                            convert_pairs::<BGR, NV12>(job, start, end);
+                        });
+                    }
+                });
+            }
+            let odd = pairs * 2;
+            if odd < job.height {
+                convert_range(job, 0, job.width, odd, job.height);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn convert_pairs<const BGR: bool, const NV12: bool>(
+        job: &Job,
+        start_pair: usize,
+        end_pair: usize,
+    ) {
+        unsafe {
             let coeffs = Coeffs::new();
-            let mut y = 0;
-            while y + 1 < job.height {
+            let mut y = start_pair * 2;
+            let y_end = end_pair * 2;
+            while y + 1 < y_end {
                 let mut x = 0;
                 while x + 8 <= job.width {
                     kernel8::<BGR, NV12>(job, &coeffs, x, y);
@@ -692,9 +779,6 @@ mod avx2 {
                     convert_range(job, x, job.width, y, y + 2);
                 }
                 y += 2;
-            }
-            if y < job.height {
-                convert_range(job, 0, job.width, y, y + 1);
             }
         }
     }
@@ -746,7 +830,11 @@ mod avx2 {
         let c0 = _mm256_and_si256(pix, mask);
         let c1 = _mm256_and_si256(_mm256_srli_epi32(pix, 8), mask);
         let c2 = _mm256_and_si256(_mm256_srli_epi32(pix, 16), mask);
-        if BGR { (c2, c1, c0) } else { (c0, c1, c2) }
+        if BGR {
+            (c2, c1, c0)
+        } else {
+            (c0, c1, c2)
+        }
     }
 
     #[target_feature(enable = "avx2")]
@@ -1047,11 +1135,9 @@ mod tests {
                 "row {row} expected {value}, got {:?}",
                 &plane.data[start..start + plane.row_bytes.min(8)]
             );
-            assert!(
-                plane.data[start + plane.row_bytes..start + plane.stride]
-                    .iter()
-                    .all(|byte| *byte == 0xA5)
-            );
+            assert!(plane.data[start + plane.row_bytes..start + plane.stride]
+                .iter()
+                .all(|byte| *byte == 0xA5));
         }
     }
 
@@ -1065,11 +1151,9 @@ mod tests {
                 let expected = if index % 2 == 0 { cb } else { cr };
                 assert_eq!(*byte, expected, "uv {row}:{index}");
             }
-            assert!(
-                plane.data[start + plane.row_bytes..start + plane.stride]
-                    .iter()
-                    .all(|byte| *byte == 0xA5)
-            );
+            assert!(plane.data[start + plane.row_bytes..start + plane.stride]
+                .iter()
+                .all(|byte| *byte == 0xA5));
         }
     }
 
